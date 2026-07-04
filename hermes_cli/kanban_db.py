@@ -594,6 +594,36 @@ def task_attachments_dir(task_id: str, board: Optional[str] = None) -> Path:
     return attachments_root(board=board) / task_id
 
 
+def artifacts_root(board: Optional[str] = None) -> Path:
+    """Return the directory where completed-task deliverables are archived.
+
+    Scratch workspaces are deliberately ephemeral: :func:`complete_task` removes
+    them after a successful run so the Kanban workspaces tree does not grow
+    without bound.  Deliverables passed explicitly via
+    ``kanban_complete(artifacts=[...])`` need the opposite lifecycle: they must
+    remain readable after the worker exits and the scratch directory is swept.
+
+    ``HERMES_KANBAN_ARTIFACTS_ROOT`` pins the archive root for operators who
+    want artifacts on a specific volume.  Otherwise artifacts are kept next to
+    the board's other durable storage, per-board and outside ``workspaces/`` so
+    workspace cleanup cannot delete them.
+    """
+    override = os.environ.get("HERMES_KANBAN_ARTIFACTS_ROOT", "").strip()
+    if override:
+        return Path(override).expanduser()
+    slug = _normalize_board_slug(board)
+    if slug is None:
+        slug = get_current_board()
+    if slug == DEFAULT_BOARD:
+        return kanban_home() / "kanban" / "artifacts"
+    return board_dir(slug) / "artifacts"
+
+
+def task_artifacts_dir(task_id: str, board: Optional[str] = None) -> Path:
+    """Return the stable artifact archive directory for a completed task."""
+    return artifacts_root(board=board) / task_id
+
+
 def worker_logs_dir(board: Optional[str] = None) -> Path:
     """Return the directory under which per-task worker logs are written.
 
@@ -3975,6 +4005,76 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+def _archive_completion_artifacts(
+    task_id: str,
+    metadata: Optional[dict],
+    *,
+    board: Optional[str] = None,
+) -> Optional[dict]:
+    """Copy explicit completion artifacts to durable per-task storage.
+
+    Workers often produce deliverables inside their scratch workspace and pass
+    those paths through ``kanban_complete(artifacts=[...])``.  The completion
+    path cleans scratch workspaces immediately after marking the task done, so
+    event payloads could point at files that disappear before humans or child
+    agents read them.  Archive only the explicit artifact list — not the whole
+    workspace — to preserve cleanup semantics and avoid copying secrets or
+    incidental build caches.
+
+    Best-effort by design: missing paths, directories, and copy errors are
+    recorded in metadata but never block task completion.
+    """
+    if not isinstance(metadata, dict):
+        return metadata
+    raw = metadata.get("artifacts")
+    if not isinstance(raw, (list, tuple)):
+        return metadata
+
+    archived: list[str] = []
+    archive_map: dict[str, str] = {}
+    archive_errors: dict[str, str] = {}
+    dest_dir: Optional[Path] = None
+    used_names: set[str] = set()
+
+    for item in raw:
+        src_text = str(item).strip()
+        if not src_text:
+            continue
+        src = Path(src_text).expanduser()
+        try:
+            if not src.is_file():
+                archive_errors[src_text] = "not a file or missing"
+                continue
+            if dest_dir is None:
+                dest_dir = task_artifacts_dir(task_id, board=board)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = src.name or "artifact"
+            dest = dest_dir / safe_name
+            stem = dest.stem or "artifact"
+            suffix = dest.suffix
+            counter = 1
+            while dest.exists() or dest.name in used_names:
+                dest = dest_dir / f"{stem}-{counter}{suffix}"
+                counter += 1
+            shutil.copy2(src, dest)
+            used_names.add(dest.name)
+            dest_s = str(dest)
+            archived.append(dest_s)
+            archive_map[src_text] = dest_s
+        except Exception as exc:  # best-effort; completion must continue
+            archive_errors[src_text] = str(exc)
+
+    if not archived and not archive_errors:
+        return metadata
+    updated = dict(metadata)
+    if archived:
+        updated["artifacts"] = archived
+        updated["artifact_archive_map"] = archive_map
+    if archive_errors:
+        updated["artifact_archive_errors"] = archive_errors
+    return updated
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4014,6 +4114,12 @@ def complete_task(
     and never blocks.
     """
     now = int(time.time())
+    if (result is None or not str(result).strip()) and summary is not None and str(summary).strip():
+        # Keep the legacy ``tasks.result`` column useful for dashboards,
+        # audits, and OA-Dog: workers are encouraged to pass ``summary`` as the
+        # structured handoff, but an empty task result makes terminal cards look
+        # evidence-free even when the run row has a readable summary.
+        result = str(summary).strip()
 
     # Gate: verify created_cards BEFORE the main write txn. A rejected
     # completion still needs an auditable event, so we emit it in a
@@ -4041,6 +4147,8 @@ def complete_task(
             raise HallucinatedCardsError(phantom_cards, task_id)
     else:
         verified_cards = []
+
+    metadata = _archive_completion_artifacts(task_id, metadata)
 
     with write_txn(conn):
         if expected_run_id is None:
@@ -4577,6 +4685,11 @@ def block_task(
         raise ValueError(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
+    result_text = (
+        str(reason).strip()
+        if reason is not None and str(reason).strip()
+        else None
+    )
     routed_to = "blocked"
     recurrences = 0
     with write_txn(conn):
@@ -4603,6 +4716,7 @@ def block_task(
                 """
                 UPDATE tasks
                    SET status        = 'todo',
+                       result        = COALESCE(?, result),
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
@@ -4610,8 +4724,8 @@ def block_task(
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """ + ("" if expected_run_id is None else " AND current_run_id = ?"),
-                (kind, task_id) if expected_run_id is None
-                else (kind, task_id, int(expected_run_id)),
+                (result_text, kind, task_id) if expected_run_id is None
+                else (result_text, kind, task_id, int(expected_run_id)),
             )
             if cur.rowcount != 1:
                 return False
@@ -4656,6 +4770,7 @@ def block_task(
                 """
                 UPDATE tasks
                    SET status        = 'triage',
+                       result        = COALESCE(?, result),
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
@@ -4664,8 +4779,8 @@ def block_task(
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """ + ("" if expected_run_id is None else " AND current_run_id = ?"),
-                (kind, recurrences, task_id) if expected_run_id is None
-                else (kind, recurrences, task_id, int(expected_run_id)),
+                (result_text, kind, recurrences, task_id) if expected_run_id is None
+                else (result_text, kind, recurrences, task_id, int(expected_run_id)),
             )
             if cur.rowcount != 1:
                 return False
@@ -4695,6 +4810,7 @@ def block_task(
                     """
                     UPDATE tasks
                        SET status        = 'blocked',
+                           result        = COALESCE(?, result),
                            claim_lock    = NULL,
                            claim_expires = NULL,
                            worker_pid    = NULL,
@@ -4703,13 +4819,14 @@ def block_task(
                      WHERE id = ?
                        AND status IN ('running', 'ready')
                     """,
-                    (kind, recurrences, task_id),
+                    (result_text, kind, recurrences, task_id),
                 )
             else:
                 cur = conn.execute(
                     """
                     UPDATE tasks
                        SET status        = 'blocked',
+                           result        = COALESCE(?, result),
                            claim_lock    = NULL,
                            claim_expires = NULL,
                            worker_pid    = NULL,
@@ -4719,7 +4836,7 @@ def block_task(
                        AND status IN ('running', 'ready')
                        AND current_run_id = ?
                     """,
-                    (kind, recurrences, task_id, int(expected_run_id)),
+                    (result_text, kind, recurrences, task_id, int(expected_run_id)),
                 )
             if cur.rowcount != 1:
                 return False
@@ -5678,6 +5795,12 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
+
+# Escalation for review-flavoured guards (active_pr / recent_success): after
+# this many respawn_guarded events within the window, the dispatcher stops
+# deferring and issues the sticky needs_input block itself (see dispatch tick).
+_RESPAWN_GUARD_BLOCK_TICKS = 30       # ~30 min at the default 60s interval
+_RESPAWN_GUARD_BLOCK_WINDOW = 3600    # seconds
 
 # Pattern matching a GitHub PR URL in task comments.
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
@@ -7240,6 +7363,40 @@ def _dispatch_once_locked(
                         conn, row["id"], "respawn_guarded",
                         {"reason": guard_reason},
                     )
+                # Review-flavoured guards (active_pr / recent_success) mean
+                # "useful work already delivered — wait for review". Deferring
+                # them tick after tick leaves the task permanently
+                # ready-but-unspawnable: recompute_ready keeps promoting it (a
+                # review gate is a CHILD, not a parent, so parent-gating never
+                # holds it back) while the guard keeps refusing the spawn.
+                # Observed as a 14.7h silent stall ("ready queue non-empty,
+                # 0 workers spawned"). After _RESPAWN_GUARD_BLOCK_TICKS
+                # guarded ticks inside _RESPAWN_GUARD_BLOCK_WINDOW, convert
+                # the deadlock into the sticky needs_input block the worker
+                # should have issued, so the ready queue reflects reality.
+                if guard_reason in ("active_pr", "recent_success"):
+                    guarded_ticks = conn.execute(
+                        "SELECT COUNT(*) FROM task_events "
+                        "WHERE task_id = ? AND kind = 'respawn_guarded' "
+                        "AND created_at >= ?",
+                        (
+                            row["id"],
+                            int(time.time()) - _RESPAWN_GUARD_BLOCK_WINDOW,
+                        ),
+                    ).fetchone()[0]
+                    if guarded_ticks >= _RESPAWN_GUARD_BLOCK_TICKS:
+                        if block_task(
+                            conn, row["id"],
+                            reason=(
+                                f"auto-block: respawn guarded "
+                                f"({guard_reason}) for {guarded_ticks} "
+                                "consecutive ticks — work already delivered, "
+                                "waiting on review/merge; unblock after the "
+                                "gate verdict"
+                            ),
+                            kind="needs_input",
+                        ):
+                            result.auto_blocked.append(row["id"])
             continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))

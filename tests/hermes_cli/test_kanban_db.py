@@ -1180,6 +1180,25 @@ def test_block_then_unblock(kanban_home):
         assert kb.get_task(conn, t).status == "ready"
 
 
+def test_block_without_reason_preserves_existing_result(kanban_home):
+    """Legacy/direct block calls must not erase existing evidence."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="x", assignee="a")
+        conn.execute(
+            "UPDATE tasks SET result = ? WHERE id = ?",
+            ("existing evidence", t),
+        )
+        conn.commit()
+        kb.claim_task(conn, t)
+
+        assert kb.block_task(conn, t, reason=None, kind=None)
+        task = kb.get_task(conn, t)
+
+    assert task is not None
+    assert task.status == "blocked"
+    assert task.result == "existing evidence"
+
+
 def test_unblock_resets_failure_counters(kanban_home):
     """unblock_task must reset consecutive_failures and last_failure_error."""
     with kb.connect() as conn:
@@ -1991,6 +2010,80 @@ def test_dispatch_respawn_guard_skips_recent_success(
         assert kb.get_task(conn, t).status == "ready"  # not blocked, just skipped
 
 
+def test_dispatch_respawn_guard_escalates_persistent_active_pr_to_sticky_block(
+    kanban_home, all_assignees_spawnable
+):
+    """A review-flavoured guard (active_pr) that persists past
+    _RESPAWN_GUARD_BLOCK_TICKS stops deferring and issues the sticky
+    needs_input block itself.
+
+    Without this, a task whose worker delivered a PR but never called
+    kanban_block loops forever: recompute_ready promotes it (its review
+    gate is a child, not a parent) while the guard refuses every spawn —
+    permanently ready-but-unspawnable (observed 14.7h stall).
+    """
+    spawned_ids = []
+
+    def fake_spawn(task, workspace):
+        spawned_ids.append(task.id)
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="pr-parked", assignee="alice")
+        kb.add_comment(
+            conn, t, "worker",
+            "PR created: https://github.com/totemx-AI/subsidysmart/pull/99",
+        )
+        # Simulate a long run of guarded ticks just below the threshold;
+        # the dispatch tick below appends one more and crosses it.
+        now = int(time.time())
+        for i in range(kb._RESPAWN_GUARD_BLOCK_TICKS - 1):
+            conn.execute(
+                "INSERT INTO task_events (task_id, kind, payload, created_at) "
+                "VALUES (?, 'respawn_guarded', '{\"reason\": \"active_pr\"}', ?)",
+                (t, now - 60 * (kb._RESPAWN_GUARD_BLOCK_TICKS - 1 - i)),
+            )
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert (t, "active_pr") in res.respawn_guarded
+    assert t not in spawned_ids
+    assert t in res.auto_blocked, (
+        f"persistent active_pr guard should escalate to a sticky block; "
+        f"got auto_blocked={res.auto_blocked!r}"
+    )
+    with kb.connect() as conn:
+        task = kb.get_task(conn, t)
+        assert task.status == "blocked"
+        # Sticky: the block emitted a 'blocked' event, so recompute_ready
+        # must NOT auto-promote it back to ready.
+        assert kb._has_sticky_block(conn, t)
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, t).status == "blocked"
+
+
+def test_dispatch_respawn_guard_below_threshold_still_defers(
+    kanban_home, all_assignees_spawnable
+):
+    """Below _RESPAWN_GUARD_BLOCK_TICKS, the active_pr guard keeps the old
+    defer-only behaviour (stays ready, no block)."""
+    spawned_ids = []
+
+    def fake_spawn(task, workspace):
+        spawned_ids.append(task.id)
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="pr-fresh", assignee="alice")
+        kb.add_comment(
+            conn, t, "worker",
+            "PR created: https://github.com/totemx-AI/subsidysmart/pull/100",
+        )
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert (t, "active_pr") in res.respawn_guarded
+    assert t not in res.auto_blocked
+    with kb.connect() as conn:
+        assert kb.get_task(conn, t).status == "ready"
+
+
 def test_dispatch_respawn_guard_skips_active_pr(
     kanban_home, all_assignees_spawnable
 ):
@@ -2403,6 +2496,65 @@ def test_cleanup_workspace_honors_workspaces_root_env_override(tmp_path, monkeyp
 # ---------------------------------------------------------------------------
 # Deferred scratch cleanup for parent/child handoff (#33774)
 # ---------------------------------------------------------------------------
+
+def test_completion_archives_explicit_scratch_artifacts_before_cleanup(kanban_home):
+    """Explicit completion artifacts survive scratch workspace cleanup.
+
+    Regression for workers that passed ``kanban_complete(artifacts=[...])`` with
+    paths inside their scratch workspace: completion deleted the workspace before
+    humans or downstream agents could read the declared deliverable.
+    """
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="artifact producer", assignee="worker")
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        artifact = ws / "report.md"
+        artifact.write_text("durable handoff\n", encoding="utf-8")
+
+        assert kb.complete_task(
+            conn,
+            tid,
+            summary="produced report",
+            metadata={"artifacts": [str(artifact)]},
+        )
+        run = kb.latest_run(conn, tid)
+        events = kb.list_events(conn, tid)
+
+    assert not ws.exists(), "scratch workspace should still be cleaned up"
+    assert run and run.metadata
+    archived_paths = run.metadata["artifacts"]
+    assert len(archived_paths) == 1
+    archived = Path(archived_paths[0])
+    assert archived == kb.task_artifacts_dir(tid) / "report.md"
+    assert archived.read_text(encoding="utf-8") == "durable handoff\n"
+    assert run.metadata["artifact_archive_map"][str(artifact)] == str(archived)
+    completed = [ev for ev in events if ev.kind == "completed"][-1]
+    assert completed.payload is not None
+    assert completed.payload["artifacts"] == [str(archived)]
+
+
+def test_completion_records_missing_artifact_but_still_completes(kanban_home):
+    """A bad artifact path should not block task completion."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="missing artifact", assignee="worker")
+        missing = str(kanban_home / "kanban" / "workspaces" / tid / "missing.md")
+        assert kb.complete_task(
+            conn,
+            tid,
+            summary="attempted artifact",
+            metadata={"artifacts": [missing]},
+        )
+        task = kb.get_task(conn, tid)
+        run = kb.latest_run(conn, tid)
+
+    assert task is not None
+    assert task.status == "done"
+    assert run and run.metadata
+    assert run.metadata["artifacts"] == [missing]
+    assert run.metadata["artifact_archive_errors"] == {missing: "not a file or missing"}
+
 
 def test_cleanup_workspace_deferred_while_child_active(kanban_home):
     """A scratch parent's workspace survives completion while a child is still active.
