@@ -22,6 +22,7 @@ Optional env vars:
 """
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -90,6 +91,24 @@ def _env_bool(*names: str) -> bool:
         if value:
             return value in {"1", "true", "yes", "on"}
     return False
+
+
+def _runtime_metadata() -> dict[str, str]:
+    """Best-effort Hermes runtime identifiers for trace metadata.
+
+    The conversation-loop hooks provide the internal Hermes ``task_id`` but
+    dispatcher-spawned Kanban workers also expose the durable board id via
+    ``HERMES_KANBAN_TASK``. Keep that id explicit so Langfuse traces can be
+    joined back to the shared Kanban board without guessing from session names
+    or tool output. Empty values are omitted to avoid noisy metadata on normal
+    CLI sessions.
+    """
+    values = {
+        "profile": _env("HERMES_PROFILE"),
+        "kanban_task_id": _env("HERMES_KANBAN_TASK"),
+        "kanban_run_id": _env("HERMES_KANBAN_RUN"),
+    }
+    return {key: value for key, value in values.items() if value}
 
 
 def _debug_enabled() -> bool:
@@ -615,6 +634,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         "model": model,
         "api_mode": api_mode,
     }
+    metadata.update(_runtime_metadata())
 
     # session_id must be passed in trace_context for Langfuse session grouping.
     trace_ctx: Dict[str, Any] = {"trace_id": trace_id}
@@ -728,10 +748,53 @@ def _evict_stale_locked() -> None:
     stale = sorted(_TRACE_STATE.items(), key=lambda kv: kv[1].last_updated_at)[:over]
     for key, state in stale:
         _TRACE_STATE.pop(key, None)
+        _close_root(state)
+
+
+def _close_root(state: "TraceState") -> None:
+    """End a trace's root span by closing its context manager.
+
+    ``_start_root_trace`` enters ``start_as_current_observation`` manually and
+    keeps that generator-based context open across the turn. Calling only
+    ``root_span.end()`` leaves the generator (and its OTel context token)
+    dangling until interpreter shutdown, where its finalization runs against
+    torn-down OTel module globals and prints
+    ``Exception ignored ... isinstance() arg 2 must be a type`` on every
+    worker exit. ``__exit__`` ends the span (``end_on_exit`` default) AND
+    detaches the context token cleanly while the interpreter is still whole.
+    """
+    try:
+        state.root_ctx.__exit__(None, None, None)
+    except Exception as exc:  # pragma: no cover - fail-open
+        _debug(f"close root ctx failed: {exc}")
         try:
             state.root_span.end()
-        except Exception as exc:  # pragma: no cover - fail-open
-            _debug(f"evict stale trace failed: {exc}")
+        except Exception:
+            pass
+
+
+def _shutdown_traces() -> None:
+    """atexit safety net: close any still-open root spans, then flush.
+
+    Turns that never reach ``_finish_trace`` (worker killed, tool-only final
+    step, hard exit) would otherwise leave open generators to be finalized
+    during interpreter teardown — the source of the shutdown TypeError noise
+    seen at the end of Kanban worker logs.
+    """
+    with _STATE_LOCK:
+        states = list(_TRACE_STATE.values())
+        _TRACE_STATE.clear()
+    for state in states:
+        _close_root(state)
+    client = _LANGFUSE_CLIENT
+    if client is not None:
+        try:
+            client.shutdown()
+        except Exception:  # pragma: no cover - fail-open
+            pass
+
+
+atexit.register(_shutdown_traces)
 
 
 def _finish_trace(task_key: str, *, output: Any = None) -> None:
@@ -756,7 +819,7 @@ def _finish_trace(task_key: str, *, output: Any = None) -> None:
         if final_output is not None:
             state.root_span.set_trace_io(output=final_output)
             state.root_span.update(output=final_output)
-        state.root_span.end()
+        _close_root(state)
     except Exception as exc:  # pragma: no cover - fail-open
         _debug(f"finish trace failed: {exc}")
     finally:
