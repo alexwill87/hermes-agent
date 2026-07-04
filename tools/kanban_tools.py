@@ -489,10 +489,10 @@ def _handle_complete(args: dict, **kw) -> str:
     summary = args.get("summary")
     metadata = args.get("metadata")
     result = args.get("result")
-    if summary:
-        summary = redact_sensitive_text(str(summary), force=True)
-    if result:
-        result = redact_sensitive_text(str(result), force=True)
+    if summary is not None:
+        summary = redact_sensitive_text(str(summary), force=True).strip()
+    if result is not None:
+        result = redact_sensitive_text(str(result), force=True).strip()
     if metadata is not None and isinstance(metadata, dict):
         meta_json = json.dumps(metadata)
         meta_json = redact_sensitive_text(meta_json, force=True)
@@ -556,7 +556,8 @@ def _handle_complete(args: dict, **kw) -> str:
                 metadata["artifacts"] = artifacts
     if not (summary or result):
         return tool_error(
-            "provide at least one of: summary (preferred), result"
+            "summary or result is required — describe what you produced "
+            "with concrete evidence"
         )
     if metadata is not None and not isinstance(metadata, dict):
         return tool_error(
@@ -1149,7 +1150,10 @@ KANBAN_COMPLETE_SCHEMA = {
                 "type": "object",
                 "description": (
                     "Free-form dict of structured facts about this "
-                    "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
+                    "attempt — {\"schema\": \"agent_run_result.v1\", "
+                    "\"status\": \"done\", \"evidence\": [...], "
+                    "\"verdict\": \"pass\", \"next_state\": \"done\", "
+                    "\"changed_files\": [...], \"tests_run\": 12, "
                     "\"findings\": [...]}. Surfaced to downstream "
                     "workers alongside ``summary``."
                 ),

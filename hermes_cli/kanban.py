@@ -532,6 +532,19 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_complete.add_argument("--metadata", default=None,
                             help='JSON dict of structured facts (e.g. \'{"changed_files": [...], '
                                  '"tests_run": 12}\'). Stored on the closing run.')
+    p_complete.add_argument(
+        "--allow-empty-result",
+        action="store_true",
+        help=(
+            "Emergency escape hatch: allow completion without --result/--summary. "
+            "Requires --allow-empty-reason and records an audit note."
+        ),
+    )
+    p_complete.add_argument(
+        "--allow-empty-reason",
+        default=None,
+        help="Required human-readable reason when --allow-empty-result is used.",
+    )
 
     p_edit = sub.add_parser(
         "edit",
@@ -568,6 +581,19 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
             "Repeated same-kind re-blocks after unblock route the task to "
             "triage to break unblock loops. Omit for a generic block."
         ),
+    )
+    p_block.add_argument(
+        "--allow-empty-result",
+        action="store_true",
+        help=(
+            "Emergency escape hatch: allow blocking without a positional "
+            "reason/result. Requires --allow-empty-reason."
+        ),
+    )
+    p_block.add_argument(
+        "--allow-empty-reason",
+        default=None,
+        help="Required human-readable reason when --allow-empty-result is used.",
     )
 
     p_schedule = sub.add_parser("schedule", help="Park one or more tasks in Scheduled (waiting on time, not human input)")
@@ -1891,12 +1917,37 @@ def _cmd_complete(args: argparse.Namespace) -> int:
         except (ValueError, json.JSONDecodeError) as exc:
             print(f"kanban: --metadata: {exc}", file=sys.stderr)
             return 2
+    result = getattr(args, "result", None)
+    if result is not None and not str(result).strip():
+        result = None
+    if result is None and summary is not None and str(summary).strip():
+        result = str(summary).strip()
+    allow_empty = bool(getattr(args, "allow_empty_result", False))
+    allow_reason = (getattr(args, "allow_empty_reason", None) or "").strip()
+    if result is None:
+        if not allow_empty:
+            print(
+                "kanban: refusing to complete without --result or --summary; "
+                "use --allow-empty-result --allow-empty-reason '...' only for "
+                "explicit recovery exceptions",
+                file=sys.stderr,
+            )
+            return 2
+        if not allow_reason:
+            print(
+                "kanban: --allow-empty-result requires --allow-empty-reason",
+                file=sys.stderr,
+            )
+            return 2
+        if metadata is None:
+            metadata = {}
+        metadata["allow_empty_result_reason"] = allow_reason
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
             if not kb.complete_task(
                 conn, tid,
-                result=args.result,
+                result=result,
                 summary=summary,
                 metadata=metadata,
                 expected_run_id=_worker_run_id_for(tid),
@@ -1939,6 +1990,23 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 def _cmd_block(args: argparse.Namespace) -> int:
     reason = " ".join(args.reason).strip() if args.reason else None
     kind = getattr(args, "kind", None)
+    allow_empty = bool(getattr(args, "allow_empty_result", False))
+    allow_reason = (getattr(args, "allow_empty_reason", None) or "").strip()
+    if not reason:
+        if not allow_empty:
+            print(
+                "kanban: refusing to block without a reason/result; "
+                "use --allow-empty-result --allow-empty-reason '...' only for "
+                "explicit recovery exceptions",
+                file=sys.stderr,
+            )
+            return 2
+        if not allow_reason:
+            print(
+                "kanban: --allow-empty-result requires --allow-empty-reason",
+                file=sys.stderr,
+            )
+            return 2
     author = _profile_author()
     ids = [args.task_id] + list(getattr(args, "ids", None) or [])
     failed: list[str] = []
@@ -1946,6 +2014,13 @@ def _cmd_block(args: argparse.Namespace) -> int:
         for tid in ids:
             if reason:
                 kb.add_comment(conn, tid, author, f"BLOCKED: {reason}")
+            elif allow_reason:
+                kb.add_comment(
+                    conn,
+                    tid,
+                    author,
+                    f"ALLOW_EMPTY_RESULT(block): {allow_reason}",
+                )
             if not kb.block_task(
                 conn,
                 tid,
