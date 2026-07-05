@@ -5823,6 +5823,17 @@ _RESPAWN_GUARD_BLOCK_TICKS = 30       # ~30 min at the default 60s interval
 # from the anti-duplicate guards (active_pr / recent_success): reviewing an
 # existing PR is their purpose, not a duplication risk.
 _REVIEW_LANE_ASSIGNEES = frozenset({"oa-athena", "oa-reviewer"})
+
+
+def _provider_quota_wall_active() -> bool:
+    """True when the primary provider (codex pool) is in a known quota
+    cooldown — used by the reaper to avoid classifying quota-killed
+    workers as protocol violations (C1, harvest 06/07)."""
+    try:
+        from hermes_cli.auth import _codex_pool_rate_limit_status
+        return _codex_pool_rate_limit_status() is not None
+    except Exception:
+        return False
 _RESPAWN_GUARD_BLOCK_WINDOW = 3600    # seconds
 
 # Pattern matching a GitHub PR URL in task comments.
@@ -6560,7 +6571,29 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             pid = int(row["worker_pid"])
             kind, code = _classify_worker_exit(pid)
             rate_limited_exit = False
-            if kind == "clean_exit":
+            if kind == "clean_exit" and _provider_quota_wall_active():
+                # C1 (harvest 06/07): during a provider quota wall the agent
+                # process can die before its first tool call and still exit 0
+                # — that is the wall, not a protocol violation. 45 false
+                # violations were recorded in 80 min during the 05/07 429
+                # window, each burning a circuit-breaker strike
+                # (effective_limit 1-2 → gave_up). Reclassify as a
+                # rate-limited bail: requeue without counting a failure.
+                protocol_violation = False
+                rate_limited_exit = True
+                error_text = (
+                    f"pid {pid} exited rc=0 during an active provider quota "
+                    f"wall — reclassified rate-limited, requeued without "
+                    f"counting a failure"
+                )
+                event_kind = "rate_limited"
+                event_payload = {
+                    "pid": pid,
+                    "claimer": row["claim_lock"],
+                    "exit_code": code,
+                    "quota_wall": True,
+                }
+            elif kind == "clean_exit":
                 # Worker subprocess returned 0 but its task is still
                 # ``running`` in the DB — it exited without calling
                 # ``kanban_complete`` / ``kanban_block``. Retrying won't
