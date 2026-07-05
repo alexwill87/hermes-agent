@@ -5214,6 +5214,22 @@ def decompose_triage_task(
         for idx, child in enumerate(children):
             new_id = _new_task_id()
             title = child["title"].strip()
+            # Idempotency: re-decomposing the same root must not duplicate
+            # children (harvest 06/07: 0/263 decomposer cards had a key,
+            # 210 ended archived unused). Key = decomp:<root>:<title-slug>;
+            # an existing child with the same key is REUSED at this index
+            # so sibling parent-linking below stays coherent.
+            idem_key = "decomp:%s:%s" % (
+                task_id,
+                re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:48],
+            )
+            existing = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ?",
+                (idem_key,),
+            ).fetchone()
+            if existing is not None:
+                child_ids.append(existing["id"])
+                continue
             body = child.get("body")
             assignee = _canonical_assignee(child.get("assignee"))
             # Per-child override wins; otherwise inherit the root's
@@ -5231,8 +5247,9 @@ def decompose_triage_task(
             conn.execute(
                 "INSERT INTO tasks "
                 "(id, title, body, assignee, status, workspace_kind, "
-                " workspace_path, tenant, created_at, created_by) "
-                "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
+                " workspace_path, tenant, created_at, created_by, "
+                " idempotency_key) "
+                "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?)",
                 (
                     new_id,
                     title,
@@ -5243,6 +5260,7 @@ def decompose_triage_task(
                     tenant,
                     now,
                     (author or "decomposer"),
+                    idem_key,
                 ),
             )
             _append_event(
