@@ -2060,6 +2060,35 @@ def test_dispatch_respawn_guard_escalates_persistent_active_pr_to_sticky_block(
         assert kb.get_task(conn, t).status == "blocked"
 
 
+def test_respawn_guard_exempts_review_lanes(kanban_home):
+    """Gate/review cards cite the PR they must review — the active_pr and
+    recent_success guards must not park them (their purpose IS the PR)."""
+    with kb.connect() as conn:
+        # oa-athena assignee with a PR comment: exempt.
+        t1 = kb.create_task(conn, title="review something", assignee="oa-athena")
+        kb.add_comment(
+            conn, t1, "router",
+            "Source PR: https://github.com/totemx-AI/subsidysmart/pull/7",
+        )
+        assert kb.check_respawn_guard(conn, t1) is None
+        # [ATHENA GATE] title on a generic assignee: exempt too.
+        t2 = kb.create_task(
+            conn, title="[ATHENA GATE] repo PR#8: review output", assignee="alice",
+        )
+        kb.add_comment(
+            conn, t2, "router",
+            "Source PR: https://github.com/totemx-AI/subsidysmart/pull/8",
+        )
+        assert kb.check_respawn_guard(conn, t2) is None
+        # Control: same comment on a non-review card still guards.
+        t3 = kb.create_task(conn, title="build feature", assignee="alice")
+        kb.add_comment(
+            conn, t3, "worker",
+            "PR created: https://github.com/totemx-AI/subsidysmart/pull/9",
+        )
+        assert kb.check_respawn_guard(conn, t3) == "active_pr"
+
+
 def test_dispatch_respawn_guard_below_threshold_still_defers(
     kanban_home, all_assignees_spawnable
 ):
@@ -2106,6 +2135,43 @@ def test_dispatch_respawn_guard_skips_active_pr(
     assert t not in res.auto_blocked
     with kb.connect() as conn:
         assert kb.get_task(conn, t).status == "ready"
+
+
+def test_dispatch_respawn_guard_allows_authorized_athena_gate_with_pr_url(
+    kanban_home, all_assignees_spawnable
+):
+    """An explicitly authorized Athena gate reviews an existing PR, so
+    the PR URL in its comments is input data, not proof that this task
+    already opened a duplicate PR.
+    """
+    spawned_ids = []
+
+    def fake_spawn(task, workspace):
+        spawned_ids.append(task.id)
+
+    with kb.connect() as conn:
+        t = kb.create_task(
+            conn,
+            title="[ATHENA GATE] omar-app PR#54: review",
+            assignee="oa-athena",
+        )
+        kb.add_comment(
+            conn, t, "h-omar",
+            "OA-GH-INGEST-FP repo=omar-app; kind=pr; number=54; "
+            "url=https://github.com/omar-paris/omar-app/pull/54; "
+            "next_gate=athena-review-needed.",
+        )
+        kb.add_comment(
+            conn, t, "h-omar",
+            "UNBLOCK: H-Omar arbitration: omar-app PR#54 still OPEN/MERGEABLE; "
+            "authorize oa-athena cold review only. No merge/release from summary; "
+            "require parseable review_result.json.",
+        )
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+
+    assert t in spawned_ids
+    assert (t, "active_pr") not in res.respawn_guarded
+    assert t not in res.auto_blocked
 
 
 def test_dispatch_respawn_guard_dry_run_no_auto_block(

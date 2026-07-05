@@ -5800,12 +5800,26 @@ _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 # this many respawn_guarded events within the window, the dispatcher stops
 # deferring and issues the sticky needs_input block itself (see dispatch tick).
 _RESPAWN_GUARD_BLOCK_TICKS = 30       # ~30 min at the default 60s interval
+
+# Review lanes whose cards legitimately reference PRs/recent work — exempt
+# from the anti-duplicate guards (active_pr / recent_success): reviewing an
+# existing PR is their purpose, not a duplication risk.
+_REVIEW_LANE_ASSIGNEES = frozenset({"oa-athena", "oa-reviewer"})
 _RESPAWN_GUARD_BLOCK_WINDOW = 3600    # seconds
 
 # Pattern matching a GitHub PR URL in task comments.
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
+)
+
+# Explicit operator authorization for an Athena cold-review gate.  These tasks
+# are supposed to consume an existing PR URL as review input; the active_pr
+# duplicate-PR guard must not treat that URL as proof the gate already shipped
+# its own work.
+_RESPAWN_GUARD_ATHENA_AUTH_RE = re.compile(
+    r"\bUNBLOCK\b.*\bauthori[sz]e\b.*\boa-athena\b.*\breview\b",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -6878,6 +6892,22 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
 _clear_spawn_failures = _clear_failure_counter
 
 
+def _is_authorized_athena_gate(
+    task_row: sqlite3.Row, comment_bodies: list[str],
+) -> bool:
+    """True when an active_pr hit belongs to an explicitly authorized
+    Athena review gate rather than to a worker task that already opened a PR.
+    """
+    assignee = (task_row["assignee"] or "").strip().lower()
+    title = (task_row["title"] or "").strip().lower()
+    if assignee != "oa-athena" and "athena gate" not in title:
+        return False
+    return any(
+        body and _RESPAWN_GUARD_ATHENA_AUTH_RE.search(body)
+        for body in comment_bodies
+    )
+
+
 def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
@@ -6925,7 +6955,7 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
     genuinely dead (no live PID on this host).
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT title, assignee, last_failure_error FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -6974,6 +7004,25 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
     if err and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
+    # Review lanes are exempt from the duplication guards below: a gate card
+    # cites the very PR it must review, so the anti-duplicate-PR heuristic
+    # (active_pr) — and the recent-success damper — would park every gate
+    # forever once combined with the sticky-block escalation (observed
+    # 05/07: 3 Athena gates auto-blocked, review throughput stalled).
+    # Quota / auth blockers above still apply to these lanes.
+    lane_row = conn.execute(
+        "SELECT assignee, title FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if lane_row is not None:
+        lane_assignee = lane_row["assignee"] or ""
+        lane_title = (lane_row["title"] or "").lower()
+        if (
+            lane_assignee in _REVIEW_LANE_ASSIGNEES
+            or "[athena gate]" in lane_title
+            or lane_title.startswith("gate")
+        ):
+            return None
+
     # 3. Completed run within guard window — proof of recent success.
     cutoff = now - _RESPAWN_GUARD_SUCCESS_WINDOW
     if conn.execute(
@@ -6985,12 +7034,15 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
     pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
-    for c in conn.execute(
+    comment_rows = conn.execute(
         "SELECT body FROM task_comments WHERE task_id = ? AND created_at >= ?",
         (task_id, pr_cutoff),
-    ).fetchall():
-        if c["body"] and _RESPAWN_GUARD_PR_URL_RE.search(c["body"]):
-            return "active_pr"
+    ).fetchall()
+    comment_bodies = [c["body"] or "" for c in comment_rows]
+    if any(_RESPAWN_GUARD_PR_URL_RE.search(body) for body in comment_bodies):
+        if _is_authorized_athena_gate(row, comment_bodies):
+            return None
+        return "active_pr"
 
     return None
 
