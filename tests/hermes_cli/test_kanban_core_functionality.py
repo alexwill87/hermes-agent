@@ -2050,8 +2050,11 @@ def test_cli_bulk_complete_with_summary_rejects(kanban_home):
         conn.close()
 
 
-def test_cli_bulk_complete_without_summary_still_works(kanban_home):
-    """Bulk close with no per-task handoff is allowed — the common case."""
+def test_cli_bulk_complete_requires_result(kanban_home):
+    """Bulk close now REQUIRES --result/--summary (proof policy, local
+    patch 49b62f0e7 + contrat de carte champ 4) : a bare complete is
+    refused with a pointer to the explicit recovery escape hatch, and a
+    bulk complete WITH --result closes every listed task."""
     conn = kb.connect()
     try:
         a = kb.create_task(conn, title="a", assignee="worker")
@@ -2060,6 +2063,8 @@ def test_cli_bulk_complete_without_summary_still_works(kanban_home):
     finally:
         conn.close()
     out = run_slash(f"complete {a} {b}")
+    assert "refusing to complete without --result" in out
+    out = run_slash(f"complete {a} {b} --result 'no-artifact: bulk test closure'")
     assert f"Completed {a}" in out
     assert f"Completed {b}" in out
 
