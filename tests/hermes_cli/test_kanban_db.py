@@ -2060,6 +2060,62 @@ def test_dispatch_respawn_guard_escalates_persistent_active_pr_to_sticky_block(
         assert kb.get_task(conn, t).status == "blocked"
 
 
+def _seed_rate_limited_events(conn, task_id, n, age_seconds=0):
+    now = int(time.time())
+    for i in range(n):
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) "
+            "VALUES (?, 'rate_limited', NULL, ?)",
+            (task_id, now - age_seconds - i),
+        )
+
+
+def test_fleet_breaker_pauses_spawning(kanban_home, all_assignees_spawnable):
+    """>= _FLEET_BREAKER_TRIP rate_limited events inside the window pause
+    ALL spawning (C3): the ready task stays ready (not blocked, not
+    claimed) and fleet_paused_until is reported."""
+    spawned = []
+    with kb.connect() as conn:
+        target = kb.create_task(conn, title="wall-work", assignee="alice")
+        _seed_rate_limited_events(conn, target, kb._FLEET_BREAKER_TRIP)
+        res = kb.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawned.append(task.id),
+        )
+    assert res.fleet_paused_until > time.time()
+    assert not spawned, "no spawn may happen while the breaker is tripped"
+    with kb.connect() as conn:
+        assert kb.get_task(conn, target).status == "ready"
+
+
+def test_fleet_breaker_below_trip_spawns(kanban_home, all_assignees_spawnable):
+    """One event short of the trip threshold: spawning proceeds."""
+    spawned = []
+    with kb.connect() as conn:
+        target = kb.create_task(conn, title="ok-work", assignee="alice")
+        _seed_rate_limited_events(conn, target, kb._FLEET_BREAKER_TRIP - 1)
+        res = kb.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawned.append(task.id),
+        )
+    assert res.fleet_paused_until == 0.0
+    assert target in spawned
+
+
+def test_fleet_breaker_stale_wall_spawns(kanban_home, all_assignees_spawnable):
+    """Rate-limited events older than the trip window do not pause."""
+    spawned = []
+    with kb.connect() as conn:
+        target = kb.create_task(conn, title="old-wall", assignee="alice")
+        _seed_rate_limited_events(
+            conn, target, kb._FLEET_BREAKER_TRIP,
+            age_seconds=kb._FLEET_BREAKER_WINDOW + 120,
+        )
+        res = kb.dispatch_once(
+            conn, spawn_fn=lambda task, ws: spawned.append(task.id),
+        )
+    assert res.fleet_paused_until == 0.0
+    assert target in spawned
+
+
 def test_respawn_guard_exempts_review_lanes(kanban_home):
     """Gate/review cards cite the PR they must review — the active_pr and
     recent_success guards must not park them (their purpose IS the PR)."""

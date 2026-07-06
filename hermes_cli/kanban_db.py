@@ -5825,6 +5825,47 @@ _RESPAWN_GUARD_BLOCK_TICKS = 30       # ~30 min at the default 60s interval
 _REVIEW_LANE_ASSIGNEES = frozenset({"oa-athena", "oa-reviewer"})
 
 
+# C3 fleet quota breaker (harvest 06/07): during the 05/07 429 wall the
+# dispatcher attempted 44 doomed spawns. When >= _FLEET_BREAKER_TRIP
+# rate_limited events land within _FLEET_BREAKER_WINDOW seconds, ALL
+# spawning pauses until <last event + cooldown>; the cooldown escalates
+# with the observed wall duration. Purely event-derived (stateless):
+# survives gateway restarts with no schema change. Maintenance (reclaim,
+# crash detection, promotion) is never paused — only spawning.
+_FLEET_BREAKER_TRIP = 5
+_FLEET_BREAKER_WINDOW = 600           # seconds
+_FLEET_BREAKER_COOLDOWNS = (900, 1800, 3600)  # 15 → 30 → 60 min
+_fleet_pause_last_log = {"at": 0.0}
+
+
+def _fleet_quota_pause_until(conn: sqlite3.Connection) -> float:
+    """Return the epoch until which fleet spawning is paused (0.0 = not
+    paused). See the breaker comment above for the derivation."""
+    now = time.time()
+    row = conn.execute(
+        "SELECT COUNT(*), MAX(created_at) FROM task_events "
+        "WHERE kind = 'rate_limited' AND created_at > ?",
+        (int(now - _FLEET_BREAKER_WINDOW),),
+    ).fetchone()
+    count = int(row[0] or 0)
+    last_at = row[1]
+    if count < _FLEET_BREAKER_TRIP or last_at is None:
+        return 0.0
+    first_in_hour = conn.execute(
+        "SELECT MIN(created_at) FROM task_events "
+        "WHERE kind = 'rate_limited' AND created_at > ?",
+        (int(now - 3600),),
+    ).fetchone()[0] or last_at
+    wall_age = int(last_at) - int(first_in_hour)
+    if wall_age < 900:
+        cooldown = _FLEET_BREAKER_COOLDOWNS[0]
+    elif wall_age < 2400:
+        cooldown = _FLEET_BREAKER_COOLDOWNS[1]
+    else:
+        cooldown = _FLEET_BREAKER_COOLDOWNS[2]
+    return float(int(last_at) + cooldown)
+
+
 def _provider_quota_wall_active() -> bool:
     """True when the primary provider (codex pool) is in a known quota
     cooldown — used by the reaper to avoid classifying quota-killed
@@ -5894,6 +5935,9 @@ class DispatchResult:
     """Task ids reclaimed because no progress (heartbeat) was seen
     within ``dispatch_stale_timeout_seconds``."""
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
+    # C3: epoch until which the fleet quota breaker paused spawning
+    # this tick (0.0 = breaker not tripped).
+    fleet_paused_until: float = 0.0
     """Tasks skipped by the respawn guard, as ``(task_id, reason)`` pairs.
 
     Reasons: ``"blocker_auth"`` (quota/auth error — also auto-blocked),
@@ -7312,6 +7356,26 @@ def _dispatch_once_locked(
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
+    # C3 fleet quota breaker: skip ALL spawning while a provider quota
+    # wall is in force (see _fleet_quota_pause_until). The first spawn
+    # after expiry is the probe; if the wall persists, the resulting
+    # rate_limited event re-arms the pause at the next cooldown tier.
+    if ready_rows:
+        _pause_until = _fleet_quota_pause_until(conn)
+        if _pause_until > time.time():
+            result.fleet_paused_until = _pause_until
+            _now = time.time()
+            if _now - _fleet_pause_last_log["at"] >= 300:
+                _fleet_pause_last_log["at"] = _now
+                _log.warning(
+                    "fleet quota breaker: spawning paused until %s "
+                    "(%d ready task(s) deferred; maintenance continues)",
+                    time.strftime(
+                        "%H:%M:%S", time.localtime(_pause_until)
+                    ),
+                    len(ready_rows),
+                )
+            ready_rows = []
     # Honour kanban.max_in_progress: if the board already has enough running
     # tasks, skip spawning this tick so slow workers (local LLMs,
     # resource-constrained hosts) can finish what they have before more tasks
