@@ -596,6 +596,23 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="Required human-readable reason when --allow-empty-result is used.",
     )
 
+    p_handoff = sub.add_parser(
+        "handoff",
+        help=(
+            "Atomic review handoff: create/reuse the Athena gate for a "
+            "deliverable AND sticky-block the source in one verb"
+        ),
+    )
+    p_handoff.add_argument("task_id")
+    p_handoff.add_argument(
+        "--review", required=True, dest="review_ref",
+        help="What the gate must review: PR URL, PR#N, commit hash or artifact path",
+    )
+    p_handoff.add_argument(
+        "reason", nargs="*",
+        help="Optional context appended to the block reason and gate body",
+    )
+
     p_schedule = sub.add_parser("schedule", help="Park one or more tasks in Scheduled (waiting on time, not human input)")
     p_schedule.add_argument("task_id")
     p_schedule.add_argument("reason", nargs="*", help="Reason/timing note (also appended as a comment)")
@@ -980,6 +997,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "complete": _cmd_complete,
             "edit":     _cmd_edit,
             "block":    _cmd_block,
+            "handoff":  _cmd_handoff,
             "schedule": _cmd_schedule,
             "unblock":  _cmd_unblock,
             "promote":  _cmd_promote,
@@ -1984,6 +2002,28 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             )
             return 1
     print(f"Edited {args.task_id}")
+    return 0
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    reason = " ".join(args.reason).strip() if args.reason else None
+    author = _profile_author()
+    with kb.connect_closing() as conn:
+        try:
+            gate_id = kb.handoff_task(
+                conn,
+                args.task_id,
+                review_ref=args.review_ref,
+                reason=reason,
+                author=author,
+            )
+        except ValueError as exc:
+            print(f"kanban: {exc}", file=sys.stderr)
+            return 2
+    print(
+        f"Handoff {args.task_id}: gate {gate_id} (oa-athena) — source "
+        f"sticky-blocked 'review-required: {args.review_ref}'"
+    )
     return 0
 
 

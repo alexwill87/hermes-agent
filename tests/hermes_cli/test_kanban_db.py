@@ -2060,6 +2060,61 @@ def test_dispatch_respawn_guard_escalates_persistent_active_pr_to_sticky_block(
         assert kb.get_task(conn, t).status == "blocked"
 
 
+def test_handoff_creates_gate_and_sticky_blocks(kanban_home):
+    """kanban_handoff (C4): one call = gate created for the deliverable +
+    source sticky-blocked review-required + gate linked as PARENT (the
+    source waits on it). recompute_ready must never re-promote the source
+    — that was the ready-stuck deadlock class."""
+    with kb.connect() as conn:
+        src = kb.create_task(conn, title="build thing", assignee="alice")
+        gate = kb.handoff_task(
+            conn, src, review_ref="https://github.com/o/r/pull/9",
+            reason="tests green, please review the API change",
+        )
+        g = kb.get_task(conn, gate)
+        assert g is not None and g.assignee == "oa-athena"
+        assert "VERDICT: GO|NO-GO|HOLD" in (g.body or "")
+        assert conn.execute(
+            "SELECT 1 FROM task_links WHERE parent_id=? AND child_id=?",
+            (gate, src),
+        ).fetchone(), "gate must be linked as parent of the source"
+        s = kb.get_task(conn, src)
+        assert s.status == "blocked"
+        assert "review-required" in (s.result or "")
+        assert kb._has_sticky_block(conn, src)
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, src).status == "blocked", (
+            "sticky review block must survive recompute_ready"
+        )
+
+
+def test_handoff_is_idempotent_and_shares_router_key(kanban_home):
+    """Calling handoff twice reuses the same gate (idempotency key
+    auto-athena-review:<source> — the router's key, so neither path
+    duplicates the other)."""
+    with kb.connect() as conn:
+        src = kb.create_task(conn, title="again", assignee="alice")
+        g1 = kb.handoff_task(conn, src, review_ref="repo#12")
+        kb.unblock_task(conn, src)
+        g2 = kb.handoff_task(conn, src, review_ref="repo#12")
+        assert g1 == g2
+        n = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE idempotency_key = ?",
+            (f"auto-athena-review:{src}",),
+        ).fetchone()[0]
+        assert n == 1
+
+
+def test_handoff_requires_review_ref(kanban_home):
+    with kb.connect() as conn:
+        src = kb.create_task(conn, title="no-ref", assignee="alice")
+        with pytest.raises(ValueError):
+            kb.handoff_task(conn, src, review_ref="   ")
+        assert kb.get_task(conn, src).status == "ready", (
+            "a refused handoff must not touch the source"
+        )
+
+
 def _seed_rate_limited_events(conn, task_id, n, age_seconds=0):
     now = int(time.time())
     for i in range(n):

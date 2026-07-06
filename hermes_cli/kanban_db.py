@@ -3270,6 +3270,114 @@ def _synthesize_ended_run(
 # Dependency resolution (todo -> ready)
 # ---------------------------------------------------------------------------
 
+def handoff_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    review_ref: str,
+    reason: Optional[str] = None,
+    author: Optional[str] = None,
+    expected_run_id: Optional[int] = None,
+) -> str:
+    """C4 (harvest 06/07): atomic review handoff — the single verb a worker
+    calls when its deliverable needs a non-author review.
+
+    Replaces the error-prone pair «create a gate + pick the right block
+    kind» that produced the ready-stuck deadlock class (3 cards × 650-1200
+    guard ticks: a ``dependency`` block re-promotes when PARENTS finish,
+    but a review gate is a CHILD — the card came back to ready forever).
+
+    Atomic by idempotence, in safe order:
+
+    1. get-or-create the Athena gate — idempotency key
+       ``auto-athena-review:<source>`` is the SAME key the review router
+       uses, so neither path ever duplicates the other's gate;
+    2. link the gate as a PARENT of the source (the source waits on it);
+    3. sticky-block the source (``needs_input``,
+       ``review-required: <ref>``) so ``recompute_ready`` never
+       re-promotes it until the gate verdict.
+
+    A crash between steps leaves a re-callable state (same gate reused,
+    block retried). Returns the gate task id.
+    """
+    ref = (review_ref or "").strip()
+    if not ref:
+        raise ValueError(
+            "review_ref is required — PR URL, PR#N, commit hash or "
+            "artifact path (the gate must have something to review)"
+        )
+    src = get_task(conn, task_id)
+    if src is None:
+        raise ValueError(f"unknown task {task_id}")
+
+    idem = f"auto-athena-review:{task_id}"
+    row = conn.execute(
+        "SELECT id FROM tasks WHERE idempotency_key = ?", (idem,)
+    ).fetchone()
+    if row is not None:
+        gate_id = row["id"]
+    else:
+        gate_id = create_task(
+            conn,
+            title=f"[ATHENA GATE] Review {ref} (from {task_id})",
+            body=(
+                "Gate créée par kanban_handoff (verbe atomique).\n\n"
+                f"Source task: {task_id}\n"
+                f"review_target: {ref}\n"
+                f"Source title: {src.title}\n"
+                + (f"Handoff reason: {reason}\n" if reason else "")
+                + "\nMission: vérifier le livrable ci-dessus (lire la carte "
+                "source et ses commentaires, rejouer tests/smokes si "
+                "possible).\n"
+                "Clôture: kanban_complete --result commençant par "
+                f"'VERDICT: GO|NO-GO|HOLD — {ref}' puis la justification.\n"
+                "Contraintes: no commit, no push, no deploy. Review "
+                "seulement."
+            ),
+            assignee="oa-athena",
+            priority=105,
+            idempotency_key=idem,
+            created_by=author or "kanban_handoff",
+        )
+    # Block BEFORE linking: link_tasks demotes a ready child with an
+    # unfinished parent to ``todo``, and block_task refuses tasks that
+    # aren't running/ready — the sticky block must land first.
+    # Re-handoff case: a source parked in ``todo`` (parent-gated by a
+    # still-open gate from a previous handoff) is legitimate — lift it
+    # to ready so block_task can apply its full sticky bookkeeping.
+    if src.status == "todo":
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'ready' "
+                "WHERE id = ? AND status = 'todo'",
+                (task_id,),
+            )
+    blocked = block_task(
+        conn,
+        task_id,
+        reason=(
+            f"review-required: {ref}"
+            + (f" — {reason}" if reason and reason.strip() else "")
+        ),
+        kind="needs_input",
+        expected_run_id=expected_run_id,
+    )
+    if not blocked:
+        cur = get_task(conn, task_id)
+        raise ValueError(
+            f"handoff created gate {gate_id} but could not block "
+            f"{task_id} (status={cur.status if cur else '?'}) — "
+            "re-run handoff once the task is running/ready"
+        )
+    link_tasks(conn, gate_id, task_id)
+    add_comment(
+        conn, task_id, author or "kanban_handoff",
+        f"Handoff review: gate {gate_id} créée/réutilisée pour {ref}. "
+        "La carte se débloque après le verdict de la gate.",
+    )
+    return gate_id
+
+
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """Return True when ``task_id`` is sticky-blocked by an explicit
     worker/operator ``kanban_block`` call (#28712).
