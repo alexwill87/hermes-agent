@@ -2105,6 +2105,62 @@ def test_handoff_is_idempotent_and_shares_router_key(kanban_home):
         assert n == 1
 
 
+def test_gate_go_verdict_auto_unblocks_source(kanban_home):
+    """C2: the full autonomous review cycle — handoff creates the gate,
+    the gate completes VERDICT: GO, the source auto-unblocks (no manual
+    drainage)."""
+    with kb.connect() as conn:
+        src = kb.create_task(conn, title="deliver", assignee="alice")
+        gate = kb.handoff_task(conn, src, review_ref="repo#77")
+        assert kb.get_task(conn, src).status == "blocked"
+        ok = kb.complete_task(
+            conn, gate,
+            result="VERDICT: GO — repo#77 reviewed, checks green",
+        )
+        assert ok
+        s = kb.get_task(conn, src)
+        assert s.status != "blocked", (
+            f"GO verdict must auto-unblock the source, got {s.status}"
+        )
+        bodies = [
+            r[0] for r in conn.execute(
+                "SELECT body FROM task_comments WHERE task_id = ?", (src,)
+            )
+        ]
+        assert any("VERDICT: GO" in (b or "") for b in bodies)
+
+
+def test_gate_nogo_verdict_keeps_source_blocked(kanban_home):
+    """C2: NO-GO relays the verdict as a comment and keeps the source
+    blocked for rework."""
+    with kb.connect() as conn:
+        src = kb.create_task(conn, title="deliver-bad", assignee="alice")
+        gate = kb.handoff_task(conn, src, review_ref="repo#78")
+        kb.complete_task(
+            conn, gate,
+            result="VERDICT: NO-GO — repo#78 tests fail on py311",
+        )
+        assert kb.get_task(conn, src).status == "blocked"
+        bodies = [
+            r[0] for r in conn.execute(
+                "SELECT body FROM task_comments WHERE task_id = ?", (src,)
+            )
+        ]
+        assert any("VERDICT: NO-GO" in (b or "") for b in bodies)
+
+
+def test_non_verdict_completion_does_not_touch_children(kanban_home):
+    """A normal parent completing without a verdict never unblocks a
+    review-required child."""
+    with kb.connect() as conn:
+        src = kb.create_task(conn, title="waiting", assignee="alice")
+        gate = kb.handoff_task(conn, src, review_ref="repo#79")
+        kb.complete_task(
+            conn, gate, result="done without any verdict marker",
+        )
+        assert kb.get_task(conn, src).status == "blocked"
+
+
 def test_handoff_requires_review_ref(kanban_home):
     with kb.connect() as conn:
         src = kb.create_task(conn, title="no-ref", assignee="alice")

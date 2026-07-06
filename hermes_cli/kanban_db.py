@@ -4183,6 +4183,49 @@ def _archive_completion_artifacts(
     return updated
 
 
+_GATE_VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(GO|NO-GO|HOLD)\b", re.I)
+
+
+def _propagate_gate_verdict(
+    conn: sqlite3.Connection, gate_id: str, result: Optional[str],
+) -> None:
+    """C2: when a completed task's result carries ``VERDICT: GO``, unblock
+    every linked CHILD that sits in a review-required block. NO-GO/HOLD
+    relay the verdict as a comment and keep the source blocked (rework).
+    Never raises — verdict propagation must not fail a completion."""
+    try:
+        m = _GATE_VERDICT_RE.match(result or "")
+        if m is None:
+            return
+        verdict = m.group(1).upper()
+        for link in conn.execute(
+            "SELECT child_id FROM task_links WHERE parent_id = ?",
+            (gate_id,),
+        ).fetchall():
+            src = get_task(conn, link["child_id"])
+            if (
+                src is None
+                or src.status != "blocked"
+                or "review-required" not in (src.result or "")
+            ):
+                continue
+            if verdict == "GO":
+                add_comment(
+                    conn, src.id, "gate-verdict",
+                    f"VERDICT: GO (gate {gate_id}) — deblocage automatique.",
+                )
+                unblock_task(conn, src.id)
+            else:
+                add_comment(
+                    conn, src.id, "gate-verdict",
+                    f"VERDICT: {verdict} (gate {gate_id}) — la carte reste "
+                    f"bloquee pour rework. Verdict complet: "
+                    f"{(result or '')[:400]}",
+                )
+    except Exception:
+        _log.debug("gate verdict propagation failed", exc_info=True)
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4370,6 +4413,13 @@ def complete_task(
     # just tracks "is there a current pathology the breaker should
     # care about", and a success resets that question.
     _clear_failure_counter(conn, task_id)
+    # C2 (harvest 06/07): a gate completing with ``VERDICT: GO`` auto-
+    # unblocks its linked review-required sources — closing the loop
+    # kanban_handoff opened. Review wait was the system's #1 latency
+    # (median 47.9h for a 0.1h review); before this, every GO verdict
+    # needed a manual drainage pass. NO-GO/HOLD leave the source
+    # blocked for rework (the verdict is relayed as a comment).
+    _propagate_gate_verdict(conn, task_id, result)
     # Recompute ready status for dependents (separate txn so children see done).
     recompute_ready(conn)
     # Clean up the scratch workspace and any stale tmux session for the worker.
