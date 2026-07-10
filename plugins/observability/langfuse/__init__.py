@@ -701,7 +701,8 @@ def _start_child_observation(state: TraceState, *, client: Langfuse, name: str, 
 
 
 def _end_observation(observation: Any, *, output: Any = None, metadata: Optional[dict] = None,
-                     usage_details: Optional[dict] = None, cost_details: Optional[dict] = None) -> None:
+                     usage_details: Optional[dict] = None, cost_details: Optional[dict] = None,
+                     level: Optional[str] = None, status_message: Optional[str] = None) -> None:
     if observation is None:
         return
     try:
@@ -714,6 +715,10 @@ def _end_observation(observation: Any, *, output: Any = None, metadata: Optional
             update_kwargs["usage_details"] = usage_details
         if cost_details:
             update_kwargs["cost_details"] = cost_details
+        if level is not None:
+            update_kwargs["level"] = level
+        if status_message is not None:
+            update_kwargs["status_message"] = status_message
         if update_kwargs:
             observation.update(**update_kwargs)
         observation.end()
@@ -1134,6 +1139,30 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
             state.pending_tools_by_name.setdefault(tool_name, []).append(observation)
 
 
+def _detect_tool_error(result: Any) -> Optional[str]:
+    """Retourne un message si le résultat d'outil signale un ÉCHEC, sinon None.
+
+    Détection sur champs STRUCTURÉS uniquement (jamais un grep de contenu) :
+    un résultat d'outil Hermès porte un champ ``error`` en cas d'échec ; les
+    outils shell exposent ``exit_code``/``returncode``. Permet à Langfuse de
+    marquer l'observation ``level=ERROR`` — base de la mesure d'approximation.
+    """
+    if not isinstance(result, dict):
+        return None
+    if result.get("error"):
+        return str(result["error"])[:500]
+    for key in ("exit_code", "returncode", "status_code"):
+        value = result.get(key)
+        if isinstance(value, int) and value != 0:
+            return f"{key}={value}"
+    if result.get("is_error") is True:
+        return "is_error"
+    status = result.get("status")
+    if isinstance(status, str) and status.lower() in ("error", "failed", "failure"):
+        return status
+    return None
+
+
 def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = None,
                       task_id: str = "", session_id: str = "", tool_call_id: str = "",
                       turn_id: str = "", api_request_id: str = "", **_: Any) -> None:
@@ -1181,10 +1210,14 @@ def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = No
                             function_payload["output"] = safe_result_value
                         break
 
+    tool_err = _detect_tool_error(result_value)
     _end_observation(
         observation,
         output=safe_result_value,
-        metadata={"tool_name": tool_name, "args": _safe_value(args, parse_json_strings=True)},
+        metadata={"tool_name": tool_name, "args": _safe_value(args, parse_json_strings=True),
+                  "is_error": tool_err is not None},
+        level="ERROR" if tool_err is not None else None,
+        status_message=tool_err,
     )
 
 

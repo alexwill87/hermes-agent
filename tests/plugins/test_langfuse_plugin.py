@@ -839,10 +839,13 @@ class TestToolCallOutputBackfill:
 
         ended = {}
 
-        def fake_end_observation(obs, *, output=None, metadata=None, usage_details=None, cost_details=None):
+        def fake_end_observation(obs, *, output=None, metadata=None, usage_details=None,
+                                 cost_details=None, level=None, status_message=None):
             ended["observation"] = obs
             ended["output"] = output
             ended["metadata"] = metadata
+            ended["level"] = level
+            ended["status_message"] = status_message
 
         monkeypatch.setattr(mod, "_end_observation", fake_end_observation)
 
@@ -861,6 +864,54 @@ class TestToolCallOutputBackfill:
         assert state.turn_tool_calls[0]["output"] == {
             "results": [{"url": "https://example.com", "content": "Example Domain"}]
         }
+        # Un résultat sain ne marque pas d'erreur.
+        assert ended["level"] is None
+        assert ended["metadata"]["is_error"] is False
+
+    def test_post_tool_call_marks_error_level_on_failed_result(self, monkeypatch):
+        """Un résultat d'outil en échec -> observation level=ERROR (mesure d'approximation)."""
+        sys.modules.pop("plugins.observability.langfuse", None)
+        mod = importlib.import_module("plugins.observability.langfuse")
+
+        observation = object()
+        state = mod.TraceState(trace_id="trace-2", root_ctx=None, root_span=None)
+        state.tools["call-err"] = observation
+        task_key = mod._trace_key("task-2", "session-2")
+        monkeypatch.setitem(mod._TRACE_STATE, task_key, state)
+
+        ended = {}
+
+        def fake_end_observation(obs, *, output=None, metadata=None, usage_details=None,
+                                 cost_details=None, level=None, status_message=None):
+            ended["level"] = level
+            ended["status_message"] = status_message
+            ended["metadata"] = metadata
+
+        monkeypatch.setattr(mod, "_end_observation", fake_end_observation)
+
+        mod.on_post_tool_call(
+            tool_name="terminal",
+            args={"command": "ls /nope"},
+            result='{"error": "No such file or directory", "exit_code": 2}',
+            task_id="task-2",
+            session_id="session-2",
+            tool_call_id="call-err",
+        )
+
+        assert ended["level"] == "ERROR"
+        assert "No such file" in ended["status_message"]
+        assert ended["metadata"]["is_error"] is True
+
+    def test_detect_tool_error_structured_only(self):
+        mod = importlib.import_module("plugins.observability.langfuse")
+        assert mod._detect_tool_error({"error": "boom"}) == "boom"
+        assert mod._detect_tool_error({"exit_code": 1}) == "exit_code=1"
+        assert mod._detect_tool_error({"is_error": True}) == "is_error"
+        assert mod._detect_tool_error({"status": "failed"}) == "failed"
+        # Succès et faux positifs de contenu -> pas d'erreur.
+        assert mod._detect_tool_error({"exit_code": 0, "stdout": "error in log"}) is None
+        assert mod._detect_tool_error("plain text mentioning error") is None
+        assert mod._detect_tool_error({"content": "1| x", "total_lines": 1}) is None
 
     def test_serialize_messages_keeps_tool_name_and_call_id(self):
         sys.modules.pop("plugins.observability.langfuse", None)
