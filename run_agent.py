@@ -2027,6 +2027,13 @@ class AIAgent:
                     and sanitize_context(content).strip() != content.strip()
                 ):
                     _row_api_content = content
+                if self.platform == "cron":
+                    # Cron sessions are single-run records, not resumable
+                    # conversations. The clean operator instruction is the
+                    # durable user payload; retaining the API-bound prompt in
+                    # the sidecar would reintroduce injected skills/prefetch
+                    # data that the override deliberately removed.
+                    _row_api_content = None
                 # Persist multimodal tool results as their text summary only —
                 # base64 images would bloat the session DB and aren't useful
                 # for cross-session replay.

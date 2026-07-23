@@ -81,7 +81,9 @@ def test_repeated_cron_runs_keep_instruction_and_report_but_not_preambles(tmp_pa
             rows = db.get_messages(session_id)
             assert [row["role"] for row in rows] == ["user", "assistant"]
             assert rows[0]["content"] == instruction
+            assert rows[0]["api_content"] is None
             assert rows[1]["content"].startswith("incident report ")
+            assert rows[1]["api_content"] is None
             assert rows[1]["reasoning"] is None
             assert rows[1]["reasoning_content"] is None
             assert len(rows[1]["content"]) <= 16_384 + 64
@@ -94,9 +96,15 @@ def test_repeated_cron_runs_keep_instruction_and_report_but_not_preambles(tmp_pa
 
         # Measured before/after: retaining the system prompt, expanded skill,
         # tool output and reasoning would scale linearly with every run. The
-        # durable message content is now bounded by reports + real prompts.
+        # durable message content and API sidecars are now bounded by reports
+        # plus real prompts. The sidecar column must not retain the expanded
+        # execution prompt when the clean instruction override is persisted.
         stored_chars = db._conn.execute(
-            "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM messages"
+            """
+            SELECT COALESCE(SUM(LENGTH(content)), 0)
+                 + COALESCE(SUM(LENGTH(api_content)), 0)
+            FROM messages
+            """
         ).fetchone()[0]
         assert stored_chars < 60_000
         assert stored_chars * 10 < unbounded_chars_per_run * 3
