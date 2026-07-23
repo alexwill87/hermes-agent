@@ -616,7 +616,12 @@ class AIAgent:
                 source=source,
                 model=self.model,
                 model_config=self._session_init_model_config,
-                system_prompt=self._cached_system_prompt,
+                # A cron run is a fresh, single-turn execution. Persisting its
+                # full system prompt (SOUL, tool schemas and project rules) on
+                # every tick duplicates a large static preamble N times while
+                # providing no resumable conversation to replay. Cron keeps
+                # its searchable user instruction and final report instead.
+                system_prompt=None if source == "cron" else self._cached_system_prompt,
                 user_id=None,
                 parent_session_id=self._parent_session_id,
                 cwd=_launch_cwd_for_session(source),
@@ -1932,6 +1937,25 @@ class AIAgent:
                     continue
                 role = msg.get("role", "unknown")
                 content = msg.get("content")
+                if self.platform == "cron":
+                    # Cron has no continuation turn: persisting tool inputs,
+                    # tool outputs, intermediate tool-call envelopes, or
+                    # reasoning only expands state.db and its two FTS indexes.
+                    # Keep the operator's instruction and the final narrative
+                    # answer so cron rows remain useful to session_search.
+                    if role == "tool" or (role == "assistant" and msg.get("tool_calls")):
+                        msg[_DB_PERSISTED_MARKER] = True
+                        continue
+                    if role == "assistant":
+                        # A report can legitimately be long, but bound it so
+                        # one anomalous run cannot recreate unbounded DB/FTS
+                        # growth. User messages are intentionally never capped.
+                        _cron_report_limit = 16_384
+                        if isinstance(content, str) and len(content) > _cron_report_limit:
+                            content = (
+                                content[:_cron_report_limit]
+                                + "\n\n[... cron report truncated in session history ...]"
+                            )
                 # api_content sidecar: the exact bytes sent to the API when
                 # they differ from the clean content (stamped by the turn
                 # prologue for prefetch/plugin injections). Written verbatim
@@ -2033,11 +2057,26 @@ class AIAgent:
                     tool_calls=tool_calls_data,
                     tool_call_id=msg.get("tool_call_id"),
                     finish_reason=msg.get("finish_reason"),
-                    reasoning=msg.get("reasoning") if role == "assistant" else None,
-                    reasoning_content=msg.get("reasoning_content") if role == "assistant" else None,
-                    reasoning_details=msg.get("reasoning_details") if role == "assistant" else None,
-                    codex_reasoning_items=msg.get("codex_reasoning_items") if role == "assistant" else None,
-                    codex_message_items=msg.get("codex_message_items") if role == "assistant" else None,
+                    reasoning=(
+                        msg.get("reasoning")
+                        if role == "assistant" and self.platform != "cron" else None
+                    ),
+                    reasoning_content=(
+                        msg.get("reasoning_content")
+                        if role == "assistant" and self.platform != "cron" else None
+                    ),
+                    reasoning_details=(
+                        msg.get("reasoning_details")
+                        if role == "assistant" and self.platform != "cron" else None
+                    ),
+                    codex_reasoning_items=(
+                        msg.get("codex_reasoning_items")
+                        if role == "assistant" and self.platform != "cron" else None
+                    ),
+                    codex_message_items=(
+                        msg.get("codex_message_items")
+                        if role == "assistant" and self.platform != "cron" else None
+                    ),
                     timestamp=_row_timestamp,
                     api_content=_row_api_content,
                 )
