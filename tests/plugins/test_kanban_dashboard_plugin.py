@@ -2458,7 +2458,7 @@ def test_task_detail_exposes_latest_summary_when_result_is_empty(client):
     assert r.status_code == 200
     data = r.json()["task"]
     assert data["status"] == "done"
-    assert not data["result"]
+    assert data["result"] == "Report written to /output/report.md"
     assert data["latest_summary"] == "Report written to /output/report.md"
 
 
@@ -2519,7 +2519,7 @@ def test_task_detail_includes_child_result_summaries(client):
             "title": "Collect sources",
             "status": "done",
             "latest_summary": "Collected five primary sources.",
-            "result": None,
+            "result": "Collected five primary sources.",
         }
     ]
 

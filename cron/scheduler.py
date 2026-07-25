@@ -3429,6 +3429,12 @@ def run_job(
         # env passthrough registrations) when the cron run hops into the worker
         # thread used for inactivity timeout monitoring.
         _cron_context = contextvars.copy_context()
+        # The effective prompt includes the cron hint, loaded skill bodies and
+        # runtime script/upstream output. Those are execution scaffolding, not
+        # an operator message; retaining them on every independent run caused
+        # state.db/FTS growth proportional to the preamble size. Keep only the
+        # original cron instruction in the searchable transcript.
+        agent._cron_persist_user_message = str(job.get("prompt") or "")
         _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
         _inactivity_timeout = False
         try:

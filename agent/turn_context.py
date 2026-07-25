@@ -353,6 +353,13 @@ def build_turn_context(
     except Exception:
         logger.debug("between-turns MCP tool refresh skipped", exc_info=True)
 
+    # Cron sends a skill-expanded execution prompt to the model, but each run
+    # is independent and its searchable transcript should retain only the
+    # configured operator instruction. The scheduler stages that clean value
+    # without changing the public run_conversation call shape used by hosts.
+    if persist_user_message is None and getattr(agent, "platform", None) == "cron":
+        persist_user_message = getattr(agent, "_cron_persist_user_message", None)
+
     # Sanitize surrogate characters from user input.
     if isinstance(user_message, str):
         user_message = sanitize_surrogates(user_message)
