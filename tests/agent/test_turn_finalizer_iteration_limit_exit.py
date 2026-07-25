@@ -288,13 +288,18 @@ def test_pending_response_records_kanban_timeout(monkeypatch):
         conn,
         "task-123",
         error=(
-            "Iteration budget exhausted (60/60) — task could not complete "
+            "Iteration budget exhausted/handoff (60/60) — task could not complete "
             "within the allowed iterations"
         ),
         outcome="timed_out",
+        summary="composed report",
         release_claim=True,
         end_run=True,
-        event_payload_extra={"budget_used": 60, "budget_max": 60},
+        event_payload_extra={
+            "budget_used": 60,
+            "budget_max": 60,
+            "pre_stop_guard": False,
+        },
     )
 
 

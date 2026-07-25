@@ -1937,7 +1937,7 @@ class AIAgent:
                     continue
                 role = msg.get("role", "unknown")
                 content = msg.get("content")
-                if self.platform == "cron":
+                if getattr(self, "platform", None) == "cron":
                     # Cron has no continuation turn: persisting tool inputs,
                     # tool outputs, intermediate tool-call envelopes, or
                     # reasoning only expands state.db and its two FTS indexes.
@@ -2027,7 +2027,7 @@ class AIAgent:
                     and sanitize_context(content).strip() != content.strip()
                 ):
                     _row_api_content = content
-                if self.platform == "cron":
+                if getattr(self, "platform", None) == "cron":
                     # Cron sessions are single-run records, not resumable
                     # conversations. The clean operator instruction is the
                     # durable user payload; retaining the API-bound prompt in
@@ -2066,23 +2066,23 @@ class AIAgent:
                     finish_reason=msg.get("finish_reason"),
                     reasoning=(
                         msg.get("reasoning")
-                        if role == "assistant" and self.platform != "cron" else None
+                        if role == "assistant" and getattr(self, "platform", None) != "cron" else None
                     ),
                     reasoning_content=(
                         msg.get("reasoning_content")
-                        if role == "assistant" and self.platform != "cron" else None
+                        if role == "assistant" and getattr(self, "platform", None) != "cron" else None
                     ),
                     reasoning_details=(
                         msg.get("reasoning_details")
-                        if role == "assistant" and self.platform != "cron" else None
+                        if role == "assistant" and getattr(self, "platform", None) != "cron" else None
                     ),
                     codex_reasoning_items=(
                         msg.get("codex_reasoning_items")
-                        if role == "assistant" and self.platform != "cron" else None
+                        if role == "assistant" and getattr(self, "platform", None) != "cron" else None
                     ),
                     codex_message_items=(
                         msg.get("codex_message_items")
-                        if role == "assistant" and self.platform != "cron" else None
+                        if role == "assistant" and getattr(self, "platform", None) != "cron" else None
                     ),
                     timestamp=_row_timestamp,
                     api_content=_row_api_content,
